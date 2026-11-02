@@ -572,50 +572,99 @@ def configure_edge_tts():
 
 
 
+def _tts_clean(text):
+    t = re.sub(r'\*\*(.*?)\*\*', r'\1', text or "")
+    t = t.replace("\u200b", "").replace("\u200c", "").replace("\u200d", "").replace("\ufeff", "")
+    t = re.sub(r'[\U0001F000-\U0001FAFF\U00002600-\U000027BF]', '', t)
+    return re.sub(r'\s+', ' ', t).strip()
+
+
+def _tts_gtts_lang(voice):
+    code = (voice or "").split("-")[0].lower()
+    return {"nb": "no", "zh": "zh-CN", "he": "iw"}.get(code, code)
+
+
+async def _tts_edge(text, voice, pitch=None, attempts=2, waits=(4.0, 10.0)):
+    import edge_tts
+    last_error = None
+    for attempt in range(attempts):
+        try:
+            configure_edge_tts()
+            kwargs = {"boundary": "WordBoundary"}
+            if pitch:
+                kwargs["pitch"] = pitch
+            communicate = edge_tts.Communicate(text, voice, **kwargs)
+            bounds = []
+            chunks = bytearray()
+            async for chunk in communicate.stream():
+                kind = chunk.get("type")
+                if kind == "audio":
+                    chunks.extend(chunk.get("data", b""))
+                elif kind == "WordBoundary":
+                    bounds.append({
+                        "offset": chunk["offset"] / 10_000_000,
+                        "duration": chunk["duration"] / 10_000_000,
+                        "text": chunk.get("text", ""),
+                    })
+            if len(chunks) > 100:
+                return bytes(chunks), bounds
+            last_error = "no audio"
+        except Exception as exc:
+            last_error = exc
+        if attempt + 1 < attempts:
+            await asyncio.sleep(waits[min(attempt, len(waits) - 1)])
+    print(f"  TTS voice {voice} failed ({last_error})", flush=True)
+    return None, []
+
+
+def _tts_gtts(text, voice, filename):
+    try:
+        from gtts import gTTS
+        gTTS(text=text, lang=_tts_gtts_lang(voice), slow=False).save(str(filename))
+        return Path(filename).exists() and Path(filename).stat().st_size > 100
+    except Exception as exc:
+        print(f"  gTTS fallback failed ({exc})", flush=True)
+        return False
+
+
 async def generate_audio(turns, target_dir=None):
     configure_edge_tts()
     import edge_tts
     audio_dir = Path(target_dir) if target_dir else OUTPUT_DIR
     audio_dir.mkdir(parents=True, exist_ok=True)
+    _bad_voices = set()
     audio_files = []
     for i, turn in enumerate(turns):
-        voice = HOST1_VOICE if turn["speaker"] == "Host1" else HOST2_VOICE
+        primary_voice = HOST1_VOICE if turn["speaker"] == "Host1" else HOST2_VOICE
+        alt_voice = HOST2_VOICE if primary_voice == HOST1_VOICE else HOST1_VOICE
+        alt_pitch = "+30Hz" if primary_voice == HOST1_VOICE else "-20Hz"
         filename = audio_dir / f"audio_{i:03d}.mp3"
-        spoken_text = re.sub(r"\*\*(.*?)\*\*", r"\1", turn["spanish"])
-        # Split long sentences at commas for natural TTS pauses, then pause at sentence endings
-        paused_text = spoken_text.replace(', ', '. ').replace('. ', '... ').replace('?... ', '?... ').replace('!... ', '!... ')
-        success = False
+        spoken_text = _tts_clean(turn.get("target"))
         word_boundaries = []
         engine = "edge"
-        for attempt in range(3):
-            try:
-                configure_edge_tts()
-                communicate = edge_tts.Communicate(paused_text, voice, boundary="WordBoundary")
-                _bounds = []
-                _chunks = bytearray()
-                async for _c in communicate.stream():
-                    _t = _c.get("type")
-                    if _t == "audio":
-                        _chunks.extend(_c.get("data", b""))
-                    elif _t == "WordBoundary":
-                        _bounds.append({"offset": _c["offset"] / 10_000_000, "duration": _c["duration"] / 10_000_000, "text": _c.get("text", "")})
-                if _chunks:
-                    with open(str(filename), "wb") as _f:
-                        _f.write(_chunks)
-                word_boundaries = list(_bounds)
-                if Path(filename).exists() and Path(filename).stat().st_size > 100:
-                    success = True
-                    break
-            except Exception as e:
-                print(f"  Audio {i} attempt {attempt+1}/3 failed: {e}")
-                if attempt == 0:
-                    print(f"  Audio {i} waiting 15s before retry...")
-                    await asyncio.sleep(15.0)
-                elif attempt == 1:
-                    print(f"  Audio {i} waiting 45s before final retry...")
-                    await asyncio.sleep(45.0)
-        if not success:
-            raise RuntimeError(f"Edge TTS failed for turn {i} after 3 attempts; no fallback allowed")
+        voice = primary_voice
+        audio_bytes = None
+        if primary_voice not in _bad_voices:
+            audio_bytes, word_boundaries = await _tts_edge(spoken_text, primary_voice)
+            if audio_bytes is None:
+                _bad_voices.add(primary_voice)
+                print(f"  Voice {primary_voice} unavailable this run - switching to fallback voice", flush=True)
+        if audio_bytes is None:
+            voice = alt_voice
+            if alt_voice not in _bad_voices:
+                audio_bytes, word_boundaries = await _tts_edge(spoken_text, alt_voice, pitch=alt_pitch)
+                if audio_bytes is None:
+                    _bad_voices.add(alt_voice)
+        if audio_bytes is not None:
+            with open(str(filename), "wb") as _f:
+                _f.write(audio_bytes)
+        else:
+            engine = "gtts"
+            voice = primary_voice
+            if not _tts_gtts(spoken_text, primary_voice, filename):
+                raise RuntimeError(f"TTS failed for turn {i} on edge and gTTS")
+            word_boundaries = []
+        await asyncio.sleep(0.35)
         try:
             r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
                 "-of", "default=noprint_wrappers=1:nokey=1", str(filename)], capture_output=True, text=True)

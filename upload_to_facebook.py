@@ -407,6 +407,36 @@ def main():
         safe_print("[Facebook] Notice: No video found to upload. Skipping.")
         return 0
 
+    _video_path = Path(video_info["video"])
+    _result_path = Path(video_info["dir"]) / "facebook_upload_result.json"
+    if _result_path.exists():
+        try:
+            _prior = json.loads(_result_path.read_text(encoding="utf-8"))
+            if _prior.get("video_id"):
+                safe_print(f"[Facebook] Already uploaded this video (ID {_prior['video_id']}). Skipping duplicate post.")
+                return 0
+        except Exception:
+            pass
+    _age_h = (time.time() - _video_path.stat().st_mtime) / 3600.0
+    if _age_h > 12:
+        safe_print(f"[Facebook] Latest video is {_age_h:.1f}h old, not from this run. Skipping to avoid a duplicate post.")
+        return 0
+
+    _video_path = Path(video_info["video"])
+    _result_path = Path(video_info["dir"]) / "facebook_upload_result.json"
+    if _result_path.exists():
+        try:
+            _prior = json.loads(_result_path.read_text(encoding="utf-8"))
+            if _prior.get("video_id"):
+                safe_print(f"[Facebook] Already uploaded this video (ID {_prior['video_id']}). Skipping duplicate post.")
+                return 0
+        except Exception:
+            pass
+    _age_h = (time.time() - _video_path.stat().st_mtime) / 3600.0
+    if _age_h > 12:
+        safe_print(f"[Facebook] Latest video is {_age_h:.1f}h old, not from this run. Skipping to avoid a duplicate post.")
+        return 0
+
     title, description = parse_video_metadata(video_info)
     result = upload_to_facebook_page(
         video_path=video_info["video"],
