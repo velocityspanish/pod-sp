@@ -579,11 +579,6 @@ def _tts_clean(text):
     return re.sub(r'\s+', ' ', t).strip()
 
 
-def _tts_gtts_lang(voice):
-    code = (voice or "").split("-")[0].lower()
-    return {"nb": "no", "zh": "zh-CN", "he": "iw"}.get(code, code)
-
-
 async def _tts_edge(text, voice, pitch=None, attempts=2, waits=(4.0, 10.0)):
     import edge_tts
     last_error = None
@@ -617,16 +612,6 @@ async def _tts_edge(text, voice, pitch=None, attempts=2, waits=(4.0, 10.0)):
     return None, []
 
 
-def _tts_gtts(text, voice, filename):
-    try:
-        from gtts import gTTS
-        gTTS(text=text, lang=_tts_gtts_lang(voice), slow=False).save(str(filename))
-        return Path(filename).exists() and Path(filename).stat().st_size > 100
-    except Exception as exc:
-        print(f"  gTTS fallback failed ({exc})", flush=True)
-        return False
-
-
 async def generate_audio(turns, target_dir=None):
     configure_edge_tts()
     import edge_tts
@@ -655,15 +640,15 @@ async def generate_audio(turns, target_dir=None):
                 audio_bytes, word_boundaries = await _tts_edge(spoken_text, alt_voice, pitch=alt_pitch)
                 if audio_bytes is None:
                     _bad_voices.add(alt_voice)
-        if audio_bytes is not None:
-            with open(str(filename), "wb") as _f:
-                _f.write(audio_bytes)
-        else:
-            engine = "gtts"
-            voice = primary_voice
-            if not _tts_gtts(spoken_text, primary_voice, filename):
-                raise RuntimeError(f"TTS failed for turn {i} on edge and gTTS")
-            word_boundaries = []
+        if audio_bytes is None and alt_voice not in _bad_voices:
+            print(f"  Retrying edge voice {alt_voice} for turn {i}...", flush=True)
+            await asyncio.sleep(8.0)
+            audio_bytes, word_boundaries = await _tts_edge(
+                spoken_text, alt_voice, pitch=alt_pitch, attempts=3, waits=(10.0, 25.0, 45.0))
+        if audio_bytes is None:
+            raise RuntimeError(f"Edge TTS failed for turn {i} after all voice attempts; no fallback allowed")
+        with open(str(filename), "wb") as _f:
+            _f.write(audio_bytes)
         await asyncio.sleep(0.35)
         try:
             r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
