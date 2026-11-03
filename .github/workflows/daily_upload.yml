@@ -55,7 +55,7 @@ jobs:
       - name: Create .env
         env:
           POLLINATIONS_API_KEY: ${{ secrets.POLLINATIONS_API_KEY }}
-          AI_MODEL: ${{ secrets.AI_MODEL || 'openai' }}
+          AI_MODEL: ${{ secrets.AI_MODEL || 'openai/gpt-5.4-nano' }}
           YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
           YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
           YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
@@ -67,7 +67,7 @@ jobs:
       - name: Generate podcast
         env:
           POLLINATIONS_API_KEY: ${{ secrets.POLLINATIONS_API_KEY }}
-          AI_MODEL: ${{ secrets.AI_MODEL || 'openai' }}
+          AI_MODEL: ${{ secrets.AI_MODEL || 'openai/gpt-5.4-nano' }}
         run: python podcast_generator.py
 
       - name: 📅 Check YouTube upload schedule (Alternate days)
