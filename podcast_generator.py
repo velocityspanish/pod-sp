@@ -860,12 +860,13 @@ def clean_english(text):
     return clean_text((text or "").replace("**", ""))
 
 
-def create_frame(turn, output_path, frame_num=0, word_step=0):
+def create_frame(turn, output_path, frame_num=0, word_step=0, tokens=None):
     """Studio frame (podcast_visuals); legacy flat layout kept below as fallback."""
     try:
         import podcast_visuals as _pv
         img = _pv.render_frame(turn, frame_num if isinstance(frame_num, int) else 0, word_step,
-                               clean_english(turn.get("english", "")))
+                               clean_english(turn.get("english", "")),
+                               tokens=tokens, cur=(word_step if tokens else None))
         Path(output_path).parent.mkdir(parents=True, exist_ok=True)
         img.save(output_path)
         return
@@ -1224,7 +1225,7 @@ def render_karaoke_preview(turns, audio_files, out_dir, max_turns=3):
             step_turn = dict(turn)
             step_turn["spanish"] = marked
             img = prev_dir / f"t{ti:02d}_w{k:03d}.png"
-            create_frame(step_turn, str(img), ti)
+            create_frame(step_turn, str(img), ti, word_step=k, tokens=tokens)
             part = prev_dir / f"t{ti:02d}_w{k:03d}.mp4"
             subprocess.run(["ffmpeg", "-y", "-loop", "1", "-i", str(img),
                             "-vf", f"scale={VIDEO_WIDTH}:{VIDEO_HEIGHT},fps={FPS}",
@@ -1353,7 +1354,7 @@ def _render_turn_segment(turn, audio, video_dir, i):
             step_turn = dict(turn)
             step_turn["spanish"] = marked
             img = video_dir / f"f_{i:04d}_w{k:03d}.png"
-            create_frame(step_turn, str(img), i, k)
+            create_frame(step_turn, str(img), i, word_step=k, tokens=tokens)
             parts.append((img, steps[k]))
     if len(parts) == 1:
         img, dur = parts[0]

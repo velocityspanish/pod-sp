@@ -9,6 +9,7 @@ Static layers (background, avatars) are cached, so each karaoke step only
 composes a few images and draws text.
 """
 import math
+import podcast_text as _tx
 import random
 import re
 from functools import lru_cache
@@ -34,7 +35,29 @@ LANG = {
     "accent": (255, 197, 61),   # gold
     "accent2": (240, 72, 92),   # coral red
     "rtl": False,
+    # target-language text handling
+    "text_keys": ["spanish", "target"],
+    "translit_key": None,
+    "script_font": None,     # file in fonts/ for the native script (None = Nunito)
+    "shape": False,          # HarfBuzz shaping (Indic, Thai, Arabic, Hebrew)
+    "spaced": True,          # words separated by spaces (False: CJK, Thai)
+    "lang_tag": "es",
 }
+
+
+def _load_style():
+    import json
+    p = Path(__file__).parent / "podcast_style.json"
+    if not p.exists():
+        return
+    cfg = json.loads(p.read_text(encoding="utf-8"))
+    for k, v in cfg.items():
+        if k in ("accent", "accent2"):
+            v = tuple(v)
+        LANG[k] = v
+
+
+_load_style()
 
 # Waveform strip (ffmpeg overlays the live audio wave here)
 WAVE_BOX = (560, 878, 1360, 958)
@@ -126,7 +149,25 @@ def background():
     return img
 
 
+@lru_cache(maxsize=8)
 def _flag(size):
+    fp = Path(__file__).parent / "assets" / "flag.png"
+    if fp.exists():
+        src = Image.open(fp).convert("RGB")
+        side = min(src.size)
+        sq = src.crop(((src.width - side) // 2, (src.height - side) // 2,
+                       (src.width + side) // 2, (src.height + side) // 2)).resize((size, size), Image.LANCZOS)
+        m = Image.new("L", (size * 4, size * 4), 0)
+        ImageDraw.Draw(m).ellipse((0, 0, size * 4 - 1, size * 4 - 1), fill=255)
+        out = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+        out.paste(sq, (0, 0), m.resize((size, size), Image.LANCZOS))
+        ImageDraw.Draw(out).ellipse((0, 0, size - 1, size - 1), outline=(255, 255, 255, 200),
+                                    width=max(2, size // 22))
+        return out
+    return _band_flag(size)
+
+
+def _band_flag(size):
     bands = LANG["flag"]
     f = Image.new("RGBA", (size, size))
     d = ImageDraw.Draw(f)
@@ -382,55 +423,174 @@ def _layout(d, words, f, max_w, space):
     return lines
 
 
-def _draw_karaoke(img, text, box, accent):
+def _split_wide(ts, toks, max_w):
+    """Break tokens wider than the line into characters (scripts without spaces)."""
+    out = []
+    for t in toks:
+        if ts.width(t) > max_w and len(t) > 1:
+            out.extend(list(t))
+        else:
+            out.append(t)
+    return out
+
+
+def _layout_tokens(ts, toks, max_w, spaced):
+    """Greedy wrap -> [(line_tokens_with_index, line_width)]."""
+    sp = ts.space() if spaced else 0
+    lines, cur, cw = [], [], 0.0
+    for i, t in enumerate(toks):
+        w = ts.width(t)
+        add = w if not cur else w + sp
+        if cur and cw + add > max_w:
+            lines.append((cur, cw))
+            cur, cw = [(i, t, w)], w
+        else:
+            cur.append((i, t, w))
+            cw += add
+    if cur:
+        lines.append((cur, cw))
+    return lines
+
+
+def _clean_tokens(tokens):
+    return [re.sub(r"\*\*", "", t).strip() for t in tokens if re.sub(r"\*\*", "", t).strip()]
+
+
+def _draw_karaoke(img, tokens, cur, box, accent, max_lines=4):
+    """Per-token karaoke with a highlight pill on token `cur` (None = none)."""
     x0, y0, x1, y1 = box
-    d = draw(img)
-    words = _parse_marked(text)
-    if not words:
+    toks = _clean_tokens(tokens)
+    if not toks:
         return
-    cur_idx = next((i for i, (_, h) in enumerate(words) if h), -1)
+    spaced, rtl = LANG.get("spaced", True), LANG.get("rtl", False)
     max_w = x1 - x0
-    for size in (64, 58, 52, 46, 40, 35, 30, 26):
-        f = font(size, "ExtraBold")
-        space = d.textlength(" ", font=f) * 1.05
-        lines = _layout(d, words, f, max_w, space)
-        lh = int(size * 1.38)
-        if len(lines) * lh <= (y1 - y0) and len(lines) <= 4:
+    for size in (64, 58, 52, 46, 41, 36, 32, 28, 25):
+        ts = _tx.Typesetter(LANG, size)
+        wt = _split_wide(ts, toks, max_w) if not spaced else toks
+        lines = _layout_tokens(ts, wt, max_w, spaced)
+        lh = ts.line_h
+        if len(lines) * lh <= (y1 - y0) and len(lines) <= max_lines:
             break
+    # map highlight index through character splitting
+    if wt is not toks and cur is not None:
+        idx, pos = [], 0
+        for j, t in enumerate(toks):
+            n = len(t) if (ts.width(t) > max_w and len(t) > 1) else 1
+            idx.extend([j] * n)
+        cur_set = {i for i, j in enumerate(idx) if j == cur}
+    else:
+        cur_set = {cur} if cur is not None else set()
+    sp = ts.space() if spaced else 0
     total = len(lines) * lh
     y = y0 + ((y1 - y0) - total) // 2
-    hl_layer = Image.new("RGBA", img.size, (0, 0, 0, 0))
-    hd = ImageDraw.Draw(hl_layer)
-    k = 0
-    texts = []
+    first_cur = min(cur_set) if cur_set else None
+    hl = Image.new("RGBA", img.size, (0, 0, 0, 0))
+    hd = ImageDraw.Draw(hl)
+    placed = []
     for line, lw in lines:
         x = x0 + (max_w - lw) / 2
-        cy = y + lh / 2
-        for w, hl, ww in line:
-            if hl:
-                pad = size * 0.22
-                hd.rounded_rectangle((x - pad, cy - size * 0.62, x + ww + pad, cy + size * 0.62),
-                                     radius=int(size * 0.32), fill=accent + (255,))
+        base = y + lh / 2 + size * 0.34
+        order = line[::-1] if rtl else line
+        for i, t, w in order:
+            if i in cur_set:
+                pad = size * 0.2
+                hd.rounded_rectangle((x - pad, base - size * 0.98, x + w + pad, base + size * 0.3),
+                                     radius=int(size * 0.3), fill=accent + (255,))
                 color = (30, 18, 40)
-            elif cur_idx >= 0 and k < cur_idx:
-                color = (255, 255, 255)
-            elif cur_idx < 0:
+            elif first_cur is None or i < first_cur:
                 color = (255, 255, 255)
             else:
                 color = (185, 180, 215)
-            texts.append((x, cy, w, color))
-            x += ww + space
-            k += 1
+            placed.append((x, base, t, color))
+            x += w + sp
         y += lh
-    # highlight shadow + pill
-    sh = hl_layer.split()[3].filter(ImageFilter.GaussianBlur(10))
-    shadow = Image.new("RGBA", img.size, accent + (0,))
-    shadow.putalpha(sh.point(lambda p: p * 2 // 3))
-    comp(img, shadow)
-    comp(img, hl_layer)
+    if cur_set:
+        sh = hl.getchannel("A").filter(ImageFilter.GaussianBlur(10))
+        shadow = Image.new("RGBA", img.size, accent + (0,))
+        shadow.putalpha(sh.point(lambda p: p * 2 // 3))
+        comp(img, shadow)
+        comp(img, hl)
+    for x, base, t, color in placed:
+        im, by, _adv = ts.render(t, color)
+        comp(img, im, (int(x), int(base - by)))
+
+
+def _draw_translit(img, text, box):
+    x0, y0, x1, y1 = box
+    text = re.sub(r"\*\*", "", text or "").strip()
+    if not text:
+        return
     d = draw(img)
-    for x, cy, w, color in texts:
-        d.text((x, cy), w, font=f, fill=color, anchor="lm")
+    tf = FONTS_DIR / LANG["translit_font"] if LANG.get("translit_font") else None
+    for size in (34, 31, 28, 25, 22):
+        f = _tx.pil_font(str(tf), size, "SemiBold") if tf and tf.exists() else font(size, "Bold", italic=True)
+        lines = _layout(d, [(w, False) for w in text.split()], f, x1 - x0, d.textlength(" ", font=f))
+        lh = int(size * 1.3)
+        if len(lines) * lh <= (y1 - y0):
+            break
+    lines = lines[: max(1, (y1 - y0) // lh)]
+    y = y0 + ((y1 - y0) - len(lines) * lh) // 2
+    for line, _lw in lines:
+        d.text(((x0 + x1) / 2, y + lh / 2), " ".join(w for w, _, _ in line), font=f,
+               fill=(255, 214, 150), anchor="mm")
+        y += lh
+
+
+def _clusters(text):
+    """Grapheme-ish clusters: a base character plus its combining marks."""
+    import unicodedata
+    out = []
+    for c in text:
+        if c.isspace():
+            continue
+        if out and (unicodedata.category(c).startswith("M") or c in "\u0e31\u0e33"):
+            out[-1] += c
+        else:
+            out.append(c)
+    return out
+
+
+def _native_line_image(text, size, color, weight="ExtraBold", max_w=None, max_lines=3, stroke=0,
+                       stroke_color=(22, 12, 34)):
+    """Render a native-language title (wrapped) to an RGBA image."""
+    ts = _tx.Typesetter(LANG, size, weight)
+    spaced, rtl = LANG.get("spaced", True), LANG.get("rtl", False)
+    if spaced:
+        toks = text.split()
+    elif max_w is None or ts.width(text) <= max_w:
+        toks = [text]
+    else:
+        toks = _clusters(text)
+    lines = _layout_tokens(ts, toks, max_w or 10 ** 6, spaced)
+    if len(lines) > max_lines:
+        return None
+    if max_w and len(lines) > 1:   # balance: narrowest width that keeps the line count
+        lo, hi = max(ts.width(t) for t in toks), max_w
+        while hi - lo > 8:
+            mid = (lo + hi) / 2
+            if len(_layout_tokens(ts, toks, mid, spaced)) <= len(lines):
+                hi = mid
+            else:
+                lo = mid
+        lines = _layout_tokens(ts, toks, hi, spaced)
+    sp = ts.space() if spaced else 0
+    lh = int(size * (1.32 if LANG.get("shape") or LANG.get("script_font") else 1.12))
+    Wd = int(max(lw for _, lw in lines)) + 8
+    out = Image.new("RGBA", (Wd, lh * len(lines) + int(size * 0.4)), (0, 0, 0, 0))
+    y = 0
+    for line, lw in lines:
+        x = 0 if not rtl else Wd - 8 - lw
+        base = y + size * 0.95
+        for i, t, w in (line[::-1] if rtl else line):
+            im, by, _ = ts.render(t, color)
+            if stroke:
+                im, pad = _tx.outlined(im, stroke, stroke_color)
+                out.alpha_composite(im, (max(0, int(x - pad)), max(0, int(base - by - pad))))
+            else:
+                out.alpha_composite(im, (int(x), max(0, int(base - by))))
+            x += w + sp
+        y += lh
+    return out
 
 
 def _draw_english(d, text, box):
@@ -450,7 +610,30 @@ def _draw_english(d, text, box):
 
 
 # ---- public: one frame ------------------------------------------------------
-def render_frame(turn, turn_index, word_step=0, english=""):
+_CHIP = {}
+
+
+def _topic_chip():
+    t = _EP["topic"]
+    if t not in _CHIP:
+        img = None
+        for size in (26, 24, 22, 20):
+            img = _native_line_image(t, size, (255, 255, 255), "Bold", max_w=900, max_lines=1)
+            if img is not None:
+                break
+        _CHIP.clear()
+        _CHIP[t] = img
+    return _CHIP[t]
+
+
+def _native_text(turn):
+    for k in LANG.get("text_keys", ["target"]):
+        if turn.get(k):
+            return turn[k]
+    return ""
+
+
+def render_frame(turn, turn_index, word_step=0, english="", tokens=None, cur=None):
     acc, acc2 = LANG["accent"], LANG["accent2"]
     img = background().copy()
     speaker = turn.get("speaker", "Host1")
@@ -462,16 +645,24 @@ def render_frame(turn, turn_index, word_step=0, english=""):
     d = draw(img)
     # topic chip under the header
     if _EP["topic"]:
-        f = font(26, "Bold")
-        t = _EP["topic"]
-        tw = d.textlength(t, font=f)
-        cx = W // 2
-        d.rounded_rectangle((cx - tw / 2 - 30, 116, cx + tw / 2 + 30, 164), 24, fill=(255, 255, 255, 26),
-                            outline=acc2 + (160,), width=2)
-        d.text((cx, 140), t, font=f, fill=(255, 255, 255), anchor="mm")
+        chip = _topic_chip()
+        if chip is not None:
+            cx = W // 2
+            d.rounded_rectangle((cx - chip.width / 2 - 30, 116, cx + chip.width / 2 + 30, 164), 24,
+                                fill=(255, 255, 255, 26), outline=acc2 + (160,), width=2)
+            comp(img, chip, (cx - chip.width // 2, 140 - chip.height // 2))
 
-    native = turn.get("spanish") or turn.get("target") or ""
-    _draw_karaoke(img, native, (500, 266, 1420, 598), acc)
+    if tokens is None:
+        raw = _native_text(turn)
+        m = re.search(r"\*\*(.+?)\*\*", raw)
+        tokens = re.sub(r"\*\*", "", raw).split() if LANG.get("spaced", True) else [re.sub(r"\*\*", "", raw)]
+        cur = None
+    tr = turn.get(LANG["translit_key"], "") if LANG.get("translit_key") else ""
+    if tr and re.sub(r"\*\*", "", tr).strip():
+        _draw_karaoke(img, tokens, cur, (500, 262, 1420, 512), acc, max_lines=3)
+        _draw_translit(img, tr, (500, 518, 1420, 598))
+    else:
+        _draw_karaoke(img, tokens, cur, (500, 266, 1420, 598), acc)
     _draw_english(draw(img), english, (500, 676, 1420, 820))
 
     # progress bar
@@ -545,31 +736,31 @@ def render_thumbnail(path, minutes=15):
     en = _EP["topic_en"]
     top_y, bottom_y = 210, H - 178
     plan = None
-    for size in (240, 220, 200, 184, 168, 154, 140, 128, 116):
-        f = font(size, "Black")
-        lines = _layout(d, [(w, False) for w in topic.split()], f, 1130, d.textlength(" ", font=f))
-        if len(lines) > 3:
+    for size in (240, 220, 200, 184, 168, 154, 140, 128, 116, 104, 94):
+        one_line = LANG.get("shape") and not LANG.get("spaced", True) and size >= 116  # Thai: no safe word breaks
+        timg = _native_line_image(topic, size, (255, 255, 255), "Black", max_w=1130, max_lines=1 if one_line else 3,
+                                  stroke=max(8, size // 18), stroke_color=ink)
+        if timg is None:
             continue
         se = max(56, min(96, int(size * 0.42)))
         fe = font(se, "ExtraBold")
         el = _layout(d, [(w, False) for w in en.split()], fe, 1110, d.textlength(" ", font=fe)) if en else []
         if len(el) > 2:
             continue
-        hgt = len(lines) * int(size * 1.02) + (14 + len(el) * int(se * 1.12) if el else 0)
+        hgt = timg.height + (14 + len(el) * int(se * 1.12) if el else 0)
         if top_y + hgt <= bottom_y:
-            plan = (f, size, lines, fe, se, el, hgt)
+            plan = (timg, size, fe, se, el, hgt)
             break
     if plan is None:
-        f = font(116, "Black"); size = 116
-        lines = _layout(d, [(w, False) for w in topic.split()], f, 1130, d.textlength(" ", font=f))[:3]
-        fe, se, el, hgt = font(56, "ExtraBold"), 56, [], len(lines) * 118
-        plan = (f, size, lines, fe, se, el, hgt)
-    f, size, lines, fe, se, el, hgt = plan
+        timg = _native_line_image(topic, 90, (255, 255, 255), "Black", max_w=1130, max_lines=9,
+                                  stroke=6, stroke_color=ink)
+        plan = (timg, 90, font(56, "ExtraBold"), 56, [], timg.height)
+    timg, size, fe, se, el, hgt = plan
     y = top_y + max(0, (bottom_y - top_y - hgt) // 2)
-    for line, _lw in lines:
-        d.text((72, y), " ".join(w for w, _, _ in line), font=f, fill=(255, 255, 255), anchor="lt",
-               stroke_width=max(8, size // 18), stroke_fill=ink)
-        y += int(size * 1.02)
+    tx = 72 if not LANG.get("rtl") else max(72, 72 + 1130 - timg.width)
+    comp(img, timg, (tx, y))
+    y += timg.height
+    d = draw(img)
     if el:
         y += 14
         for line, _lw in el:

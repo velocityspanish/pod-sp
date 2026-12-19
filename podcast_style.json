@@ -1,0 +1,31 @@
+{
+ "brand": "VELOCITY SPANISH",
+ "language": "Spanish",
+ "native_label": "ESPAÑOL",
+ "level": "A2",
+ "speaking": "hablando",
+ "listening": "escucha",
+ "host1": "MARÍA",
+ "host2": "CARLOS",
+ "site": "velocityspanish.com",
+ "accent": [
+  255,
+  197,
+  61
+ ],
+ "accent2": [
+  240,
+  72,
+  92
+ ],
+ "text_keys": [
+  "spanish",
+  "target"
+ ],
+ "translit_key": null,
+ "script_font": null,
+ "shape": false,
+ "rtl": false,
+ "spaced": true,
+ "lang_tag": "es"
+}
