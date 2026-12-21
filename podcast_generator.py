@@ -1371,7 +1371,7 @@ def _render_turn_segment(turn, audio, video_dir, i):
             *_track_inputs(tracks),
             "-filter_complex", _segment_filter(fade_start, tracks, f"scale={VIDEO_WIDTH}:{VIDEO_HEIGHT},fps={FPS}"),
             "-map", "[v]", "-map", "[a]",
-            "-c:v", "libx264", "-c:a", "aac", "-b:a", "128k",
+            "-c:v", "libx264", "-crf", "30", "-tune", "animation", "-c:a", "aac", "-b:a", "128k",
             "-pix_fmt", "yuv420p", "-preset", "veryfast",
             "-t", str(dur), str(clip)
         ], check=True, capture_output=True)
@@ -1394,7 +1394,7 @@ def _render_turn_segment(turn, audio, video_dir, i):
     tracks = _host_tracks(turn, audio, video_dir, i)
     subprocess.run(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(lst),
         "-i", audio["path"], *_track_inputs(tracks), "-filter_complex", _segment_filter(fade_start, tracks),
-        "-map", "[v]", "-map", "[a]", "-c:v", "libx264", "-c:a", "aac", "-b:a", "128k",
+        "-map", "[v]", "-map", "[a]", "-c:v", "libx264", "-crf", "30", "-tune", "animation", "-c:a", "aac", "-b:a", "128k",
         "-pix_fmt", "yuv420p", "-preset", "veryfast",
         "-shortest", str(clip)], check=True, capture_output=True)
     _cleanup_tracks(tracks)
