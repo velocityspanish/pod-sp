@@ -640,11 +640,17 @@ async def generate_audio(turns, target_dir=None):
                 audio_bytes, word_boundaries = await _tts_edge(spoken_text, alt_voice, pitch=alt_pitch)
                 if audio_bytes is None:
                     _bad_voices.add(alt_voice)
-        if audio_bytes is None and alt_voice not in _bad_voices:
-            print(f"  Retrying edge voice {alt_voice} for turn {i}...", flush=True)
-            await asyncio.sleep(8.0)
-            audio_bytes, word_boundaries = await _tts_edge(
-                spoken_text, alt_voice, pitch=alt_pitch, attempts=3, waits=(10.0, 25.0, 45.0))
+        if audio_bytes is None:
+            # The speech service drops connections in bursts: wait it out instead of losing the day.
+            for _v, _p in sorted(((primary_voice, None), (alt_voice, alt_pitch)), key=lambda vp: vp[0] in _bad_voices):
+                print(f"  Retrying edge voice {_v} patiently for turn {i}...", flush=True)
+                await asyncio.sleep(20.0)
+                audio_bytes, word_boundaries = await _tts_edge(
+                    spoken_text, _v, pitch=_p, attempts=4, waits=(30.0, 60.0, 90.0, 120.0))
+                if audio_bytes is not None:
+                    voice = _v
+                    _bad_voices.discard(_v)
+                    break
         if audio_bytes is None:
             raise RuntimeError(f"Edge TTS failed for turn {i} after all voice attempts; no fallback allowed")
         with open(str(filename), "wb") as _f:
